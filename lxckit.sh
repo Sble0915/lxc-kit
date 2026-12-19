@@ -67,7 +67,7 @@ run_lxc() {
     fi
 }
 
-# 방화벽/NAT 작업을 root 권한으로 실행 (sudo 불가 시 su 폴백)
+# 방화벽/시스템 설정 작업을 root 권한으로 실행 (sudo 불가 시 su 폴백)
 run_root_bash() {
     local script="$1"
     if [[ $EUID -eq 0 ]]; then
@@ -77,8 +77,92 @@ run_root_bash() {
     elif command -v sudo >/dev/null 2>&1 && groups "$CURRENT_USER" | grep -qwE 'sudo|wheel|admin'; then
         sudo bash -c "$script"
     else
-        warn "방화벽/NAT 설정을 위해 root 비밀번호가 필요합니다."
+        warn "시스템/방화벽 설정을 위해 root 비밀번호가 필요합니다."
         su - root -c "$script"
+    fi
+}
+
+# 비특권 LXC 실행 환경 자동 점검 및 생성 (일반 계정 전용)
+ensure_unprivileged_env() {
+    [[ "$LXC_USER" == "root" ]] && return 0
+
+    local lxc_cfg_dir="${LXC_HOME}/.config/lxc"
+    local lxc_default_conf="${lxc_cfg_dir}/default.conf"
+    local usernet_file="/etc/lxc/lxc-usernet"
+    local changed=0
+
+    # 1) /etc/subuid, /etc/subgid 확인 및 미등록 시 비충돌 대역 자동 할당
+    local subuid subgid
+    subuid="$(awk -F: -v u="$LXC_USER" '$1==u {print $2" "$3; exit}' /etc/subuid 2>/dev/null || true)"
+    subgid="$(awk -F: -v u="$LXC_USER" '$1==u {print $2" "$3; exit}' /etc/subgid 2>/dev/null || true)"
+
+    if [[ -z "$subuid" || -z "$subgid" ]]; then
+        warn "'${LXC_USER}' 계정의 subuid/subgid 설정이 없어 자동으로 할당합니다..."
+        local next_id end_id
+        next_id="$(awk -F: 'BEGIN{m=100000} {if($2+$3>m) m=$2+$3} END{print m}' /etc/subuid /etc/subgid 2>/dev/null || echo 100000)"
+        end_id=$((next_id + 65535))
+        run_root_bash "
+            usermod --add-subuids '${next_id}-${end_id}' --add-subgids '${next_id}-${end_id}' '${LXC_USER}'
+        "
+        subuid="$(awk -F: -v u="$LXC_USER" '$1==u {print $2" "$3; exit}' /etc/subuid 2>/dev/null || true)"
+        subgid="$(awk -F: -v u="$LXC_USER" '$1==u {print $2" "$3; exit}' /etc/subgid 2>/dev/null || true)"
+        if [[ -z "$subuid" || -z "$subgid" ]]; then
+            err "'${LXC_USER}'의 subuid/subgid 할당에 실패했습니다. /etc/subuid, /etc/subgid를 확인하세요."
+            exit 1
+        fi
+        ok "subuid(${subuid}), subgid(${subgid}) 자동 할당 완료"
+        changed=1
+    fi
+
+    # 2) ~/.config/lxc/default.conf 자동 생성
+    if [[ ! -f "$lxc_default_conf" ]] || ! grep -q 'lxc\.idmap' "$lxc_default_conf" 2>/dev/null; then
+        info "'${LXC_USER}' 계정의 비특권 LXC 설정(${lxc_default_conf})을 자동 생성합니다..."
+        mkdir -p "$lxc_cfg_dir"
+        cat <<EOF > "$lxc_default_conf"
+lxc.include = /etc/lxc/default.conf
+lxc.idmap = u 0 ${subuid}
+lxc.idmap = g 0 ${subgid}
+lxc.apparmor.profile = unconfined
+EOF
+        if [[ $EUID -eq 0 ]]; then
+            chown "${LXC_USER}:${LXC_USER}" "${LXC_HOME}/.config" 2>/dev/null || true
+            chown -R "${LXC_USER}:${LXC_USER}" "$lxc_cfg_dir"
+        fi
+        ok "default.conf 생성 완료 (u 0 ${subuid} / g 0 ${subgid})"
+        changed=1
+    fi
+
+    # 3) /etc/lxc/lxc-usernet 네트워크 브리지 권한 확인 및 자동 추가
+    if ! grep -qE "^[[:space:]]*${LXC_USER}[[:space:]]+" "$usernet_file" 2>/dev/null; then
+        info "'${LXC_USER}' 계정의 네트워크 브리지 권한(${usernet_file})을 추가합니다..."
+        run_root_bash "
+            mkdir -p /etc/lxc
+            touch '$usernet_file'
+            echo '${LXC_USER} veth lxcbr0 10' >> '$usernet_file'
+        "
+        ok "lxc-usernet 권한 추가 완료 (${LXC_USER} veth lxcbr0 10)"
+        changed=1
+    fi
+
+    # 4) 컨테이너 저장 경로 생성 및 상위 디렉터리 탐색(+x) 권한 보장
+    if [[ ! -d "$LXC_DIR" ]]; then
+        mkdir -p "$LXC_DIR"
+        if [[ $EUID -eq 0 ]]; then
+            chown "${LXC_USER}:${LXC_USER}" "${LXC_HOME}/.local" "${LXC_HOME}/.local/share" "$LXC_DIR" 2>/dev/null || true
+        fi
+        changed=1
+    fi
+
+    local p
+    for p in "$LXC_HOME" "${LXC_HOME}/.local" "${LXC_HOME}/.local/share"; do
+        if [[ -d "$p" ]] && [[ "$(stat -c '%A' "$p")" != *x ]]; then
+            chmod o+x "$p"
+            changed=1
+        fi
+    done
+
+    if [[ $changed -eq 1 ]]; then
+        ok "'${LXC_USER}' 계정의 비특권 LXC 환경 자동 구성을 완료했습니다."
     fi
 }
 
@@ -708,6 +792,7 @@ power_and_attach() {
 # ==============================================================================
 main_menu() {
     check_dependencies
+    ensure_unprivileged_env
     while true; do
         echo -e "\n${BOLD}${BLUE}================================================${NC}"
         echo -e "${BOLD}   LXC 통합 관리 도구 (lxckit.sh)${NC}"
