@@ -67,6 +67,34 @@ run_lxc() {
     fi
 }
 
+# 컨테이너를 스크립트/SSH 세션과 분리된 백그라운드 세션으로 시작
+start_lxc_container() {
+    local name="$1"
+    if [[ "$LXC_USER" == "root" ]]; then
+        setsid lxc-start -n "$name" </dev/null >/dev/null 2>&1
+    else
+        run_lxc systemd-run --user --scope -p "Delegate=yes" \
+            lxc-start -n "$name" </dev/null >/dev/null 2>&1 \
+        || run_lxc setsid lxc-start -n "$name" </dev/null >/dev/null 2>&1
+    fi
+}
+
+# 컨테이너에 독립 세션으로 접속하며 현재 lxckit.sh 프로세스는 즉시 종료
+attach_lxc_container() {
+    local name="$1"
+    info "'${name}' 컨테이너에 독립 세션으로 접속합니다. (lxckit.sh 종료 / 나오려면 exit 입력)"
+    if [[ "$CURRENT_USER" == "$LXC_USER" ]]; then
+        exec lxc-attach -n "$name"
+    else
+        local runtime_dir="/run/user/${LXC_UID}"
+        exec sudo -u "$LXC_USER" -H \
+            env PATH="$SAFE_PATH" \
+                XDG_RUNTIME_DIR="$runtime_dir" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+                lxc-attach -n "$name"
+    fi
+}
+
 # 방화벽/시스템 설정 작업을 root 권한으로 실행 (sudo 불가 시 su 폴백)
 run_root_bash() {
     local script="$1"
@@ -114,7 +142,7 @@ ensure_unprivileged_env() {
         changed=1
     fi
 
-    # 2) ~/.config/lxc/default.conf 자동 생성
+    # 2) ~/.config/lxc/default.conf 자동 생성 및 AppArmor unconfined 보장
     if [[ ! -f "$lxc_default_conf" ]] || ! grep -q 'lxc\.idmap' "$lxc_default_conf" 2>/dev/null; then
         info "'${LXC_USER}' 계정의 비특권 LXC 설정(${lxc_default_conf})을 자동 생성합니다..."
         mkdir -p "$lxc_cfg_dir"
@@ -129,6 +157,13 @@ EOF
             chown -R "${LXC_USER}:${LXC_USER}" "$lxc_cfg_dir"
         fi
         ok "default.conf 생성 완료 (u 0 ${subuid} / g 0 ${subgid})"
+        changed=1
+    elif ! grep -qE '^[[:space:]]*lxc\.apparmor\.profile' "$lxc_default_conf" 2>/dev/null; then
+        echo "lxc.apparmor.profile = unconfined" >> "$lxc_default_conf"
+        if [[ $EUID -eq 0 ]]; then
+            chown "${LXC_USER}:${LXC_USER}" "$lxc_default_conf"
+        fi
+        ok "default.conf에 AppArmor unconfined 설정 추가 완료"
         changed=1
     fi
 
@@ -160,6 +195,15 @@ EOF
             changed=1
         fi
     done
+
+    # 5) 로그아웃/스크립트 종료 후에도 컨테이너 유지를 위한 linger 활성화
+    if command -v loginctl >/dev/null 2>&1; then
+        if [[ "$(loginctl show-user "$LXC_USER" -p Linger --value 2>/dev/null || echo no)" != "yes" ]]; then
+            run_root_bash "loginctl enable-linger '${LXC_USER}'"
+            ok "'${LXC_USER}' 계정 백그라운드 유지(linger) 활성화 완료"
+            changed=1
+        fi
+    fi
 
     if [[ $changed -eq 1 ]]; then
         ok "'${LXC_USER}' 계정의 비특권 LXC 환경 자동 구성을 완료했습니다."
@@ -219,6 +263,17 @@ get_bridge_prefix() {
     fi
 }
 
+# lxcbr0 게이트웨이 IP 확인 (기본 10.0.3.1)
+get_bridge_gateway() {
+    local gw
+    gw="$(ip -4 -o addr show dev lxcbr0 2>/dev/null | awk '{print $4}' | cut -d'/' -f1 | head -n1)"
+    if [[ -n "$gw" ]]; then
+        echo "$gw"
+    else
+        echo "$(get_bridge_prefix).1"
+    fi
+}
+
 # 사용 가능한 다음 고정 IP 탐색 (.10 ~ .250)
 find_next_free_ip() {
     local prefix used_ips host_octet candidate
@@ -260,7 +315,7 @@ ensure_nat_block() {
     local prefix
     prefix="$(get_bridge_prefix)"
     run_root_bash "
-        if ! grep -q '^\*nat' '$UFW_BEFORE_RULES'; then
+        if [[ -f '$UFW_BEFORE_RULES' ]] && ! grep -q '^\*nat' '$UFW_BEFORE_RULES'; then
             cp '$UFW_BEFORE_RULES' '$UFW_BACKUP'
             tmp=\$(mktemp)
             cat <<EOF > \"\$tmp\"
@@ -274,6 +329,18 @@ EOF
             cat '$UFW_BEFORE_RULES' >> \"\$tmp\"
             mv \"\$tmp\" '$UFW_BEFORE_RULES'
             chmod 640 '$UFW_BEFORE_RULES'
+        fi
+    "
+}
+
+# 호스트 lxcbr0 포워딩 및 UFW 기본 허용 보장
+ensure_host_bridge_network() {
+    ensure_nat_block
+    run_root_bash "
+        sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q 'Status: active'; then
+            ufw allow in on lxcbr0 >/dev/null 2>&1 || true
+            ufw route allow in on lxcbr0 >/dev/null 2>&1 || true
         fi
     "
 }
@@ -496,7 +563,10 @@ create_container() {
     read -rp "  3) 자동 시작(lxc.start.auto = 1) 설정 후 컨테이너를 재시작할까요? (기본값: Y) [Y/n]: " do_autostart
     do_autostart="${do_autostart:-Y}"
 
-    # 6) 컨테이너 생성 실행
+    # 6) 호스트 브리지/UFW 네트워크 허용 보장
+    ensure_host_bridge_network
+
+    # 7) 컨테이너 생성 실행
     echo
     info "컨테이너 '${name}' (Ubuntu ${release}, 계정: ${LXC_USER}) 생성 중..."
     if ! run_lxc lxc-create -t download -n "$name" -- -d ubuntu -r "$release" -a amd64; then
@@ -506,33 +576,71 @@ create_container() {
     ok "컨테이너 생성 완료"
 
     local cfg="${LXC_DIR}/${name}/config"
+    local gw_ip
+    gw_ip="$(get_bridge_gateway)"
 
-    # 7) 고정 IP 적용
+    # 8) 고정 IP config 적용
     if [[ -n "$static_ip" ]]; then
         {
             echo ""
             echo "# Static IP configured by lxckit.sh"
             echo "lxc.net.0.ipv4.address = ${static_ip}/24"
-            echo "lxc.net.0.ipv4.gateway = auto"
+            echo "lxc.net.0.ipv4.gateway = ${gw_ip}"
         } >> "$cfg"
         if [[ $EUID -eq 0 && "$LXC_USER" != "root" ]]; then
             chown "${LXC_USER}:${LXC_USER}" "$cfg"
         fi
-        ok "고정 IP(${static_ip}) 설정 완료"
+        ok "LXC config 고정 IP(${static_ip}) 설정 완료"
     fi
 
-    # 8) 컨테이너 시작 및 네트워크 대기
+    # 9) 컨테이너 시작 및 부팅 대기 (독립 백그라운드 세션)
     info "컨테이너 시작 중..."
-    run_lxc lxc-start -n "$name"
+    if ! start_lxc_container "$name"; then
+        err "컨테이너 시작에 실패했습니다."
+        return 1
+    fi
     sleep 3
 
-    # 9) root 비밀번호 적용
+    # 10) 컨테이너 내부 netplan 고정 IP / 게이트웨이 / DNS 구성
+    if [[ -n "$static_ip" ]]; then
+        info "컨테이너 내부 네트워크(netplan / DNS) 구성 중..."
+        run_lxc lxc-attach -n "$name" -- bash -c "
+            if command -v netplan >/dev/null 2>&1; then
+                cat <<EOF > /etc/netplan/10-lxc.yaml
+network:
+  version: 2
+  ethernets:
+    eth0:
+      dhcp4: false
+      addresses:
+        - ${static_ip}/24
+      routes:
+        - to: default
+          via: ${gw_ip}
+      nameservers:
+        addresses:
+          - 1.1.1.1
+          - 8.8.8.8
+EOF
+                chmod 600 /etc/netplan/10-lxc.yaml
+                netplan apply >/dev/null 2>&1 || true
+            else
+                mkdir -p /etc/systemd/resolved.conf.d
+                printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\n' > /etc/systemd/resolved.conf.d/dns.conf
+                systemctl restart systemd-resolved >/dev/null 2>&1 || true
+            fi
+        "
+        sleep 2
+        ok "컨테이너 내부 고정 IP(${static_ip}) 및 DNS(1.1.1.1, 8.8.8.8) 적용 완료"
+    fi
+
+    # 11) root 비밀번호 적용
     if [[ -n "$root_pw" ]]; then
         printf 'root:%s\n' "$root_pw" | run_lxc lxc-attach -n "$name" -- chpasswd
         ok "root 비밀번호 설정 완료"
     fi
 
-    # 10-1) SSH 설치
+    # 12-1) SSH 설치
     if [[ "$do_ssh" =~ ^[Yy]$ ]]; then
         info "openssh-server 설치 및 SSH 설정 중..."
         run_lxc lxc-attach -n "$name" -- bash -c '
@@ -550,7 +658,7 @@ EOF
         ok "SSH 설치 및 활성화 완료"
     fi
 
-    # 10-2) 기본 ubuntu 계정 삭제
+    # 12-2) 기본 ubuntu 계정 삭제
     if [[ "$do_del_ubuntu" =~ ^[Yy]$ ]]; then
         info "기본 'ubuntu' 계정 및 잔여 흔적 삭제 중..."
         run_lxc lxc-attach -n "$name" -- bash -c '
@@ -564,7 +672,7 @@ EOF
         ok "기본 'ubuntu' 계정 삭제 완료"
     fi
 
-    # 10-3) 자동 시작 설정 후 재시작
+    # 12-3) 자동 시작 설정 후 재시작
     if [[ "$do_autostart" =~ ^[Yy]$ ]]; then
         if ! grep -qE '^[[:space:]]*lxc\.start\.auto' "$cfg"; then
             echo "lxc.start.auto = 1" >> "$cfg"
@@ -576,7 +684,7 @@ EOF
 
         info "설정 반영을 위해 컨테이너를 재시작합니다..."
         run_lxc lxc-stop -n "$name" -k 2>/dev/null || true
-        run_lxc lxc-start -n "$name"
+        start_lxc_container "$name"
         sleep 2
         ok "컨테이너 재시작 완료"
     fi
@@ -755,13 +863,13 @@ power_and_attach() {
         echo "  2) 정상 중지 (Stop)"
         echo "  3) 강제 중지 (Force Stop)"
         echo "  4) 재시작 (Restart)"
-        echo "  5) 즉시 셸 접속 (lxc-attach)"
+        echo "  5) 독립 세션으로 셸 접속 (lxc-attach 후 스크립트 종료)"
         echo "  0) 이전 메뉴로"
         read -rp "선택: " act
 
         case "$act" in
             1)
-                run_lxc lxc-start -n "$name" && ok "'${name}' 시작됨" || err "시작 실패"
+                start_lxc_container "$name" && ok "'${name}' 시작됨" || err "시작 실패"
                 ;;
             2)
                 run_lxc lxc-stop -n "$name" && ok "'${name}' 중지됨" || err "중지 실패"
@@ -771,14 +879,13 @@ power_and_attach() {
                 ;;
             4)
                 run_lxc lxc-stop -n "$name" -k 2>/dev/null || true
-                run_lxc lxc-start -n "$name" && ok "'${name}' 재시작됨" || err "재시작 실패"
+                start_lxc_container "$name" && ok "'${name}' 재시작됨" || err "재시작 실패"
                 ;;
             5)
                 if [[ "$st" != "RUNNING" ]]; then
                     err "컨테이너가 실행 중이 아닙니다. 먼저 시작해 주세요."
                 else
-                    info "'${name}' 셸에 접속합니다. (나오려면 exit 입력)"
-                    run_lxc lxc-attach -n "$name"
+                    attach_lxc_container "$name"
                 fi
                 ;;
             0) return ;;
