@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lxcset.sh - Unprivileged/Privileged LXC & UFW NAT Manager
+# lxckit.sh - Unprivileged/Privileged LXC & UFW NAT Manager
 # ==============================================================================
 set -uo pipefail
 
@@ -13,6 +13,10 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 DIM='\033[2m'
 NC='\033[0m'
+
+# --- 기본 PATH 보장 ---
+SAFE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="${SAFE_PATH}:${PATH:-}"
 
 # --- 실행 계정 자동 감지 (권한 분기) ---
 CURRENT_USER="$(id -un)"
@@ -31,14 +35,23 @@ else
 fi
 
 UFW_BEFORE_RULES="/etc/ufw/before.rules"
-UFW_BACKUP="/etc/ufw/before.rules.lxcset.bak"
+UFW_BACKUP="/etc/ufw/before.rules.lxckit.bak"
 
 # --- 유틸리티 함수 ---
-info()  { echo -e "${BLUE}[INFO]${NC}$*"; }
-ok()    { echo -e "${GREEN}[OK]${NC}$*"; }
-warn()  { echo -e "${YELLOW}[WARN]${NC}$*"; }
-err()   { echo -e "${RED}[ERROR]${NC}$*"; }
+info()  { echo -e "${BLUE}[INFO]${NC} $*"; }
+ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+err()   { echo -e "${RED}[ERROR]${NC} $*"; }
 pause() { echo; read -rp "계속하려면 Enter를 누르세요..."; }
+
+# 필수 패키지 사전 점검
+check_dependencies() {
+    if ! command -v lxc-create >/dev/null 2>&1; then
+        err "'lxc-create' 명령어를 찾을 수 없습니다. 현재 시스템에 LXC가 설치되어 있지 않습니다."
+        echo -e "  설치 명령어: ${CYAN}sudo apt update && sudo apt install -y lxc lxc-templates${NC}"
+        exit 1
+    fi
+}
 
 # LXC 명령어를 LXC_USER 권한으로 실행
 run_lxc() {
@@ -47,7 +60,8 @@ run_lxc() {
     else
         local runtime_dir="/run/user/${LXC_UID}"
         sudo -u "$LXC_USER" -H \
-            env XDG_RUNTIME_DIR="$runtime_dir" \
+            env PATH="$SAFE_PATH" \
+                XDG_RUNTIME_DIR="$runtime_dir" \
                 DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
                 "$@"
     fi
@@ -91,7 +105,7 @@ select_container() {
         st="$(run_lxc lxc-info -n "$c" -sH 2>/dev/null || echo "UNKNOWN")"
         ip="$(run_lxc lxc-info -n "$c" -iH 2>/dev/null | head -n1)"
         [[ -z "$ip" ]] && ip="-"
-        printf "  ${CYAN}\%2d)${NC} %-18s [%-7s] IP: %s\n" "$i" "$c" "$st" "$ip" >&2
+        printf "  ${CYAN}%2d)${NC} %-18s [%-7s] IP: %s\n" "$i" "$c" "$st" "$ip" >&2
         ((i++))
     done
     echo -e "  ${DIM} 0) 취소${NC}" >&2
@@ -101,7 +115,7 @@ select_container() {
         read -rp "번호 입력: " choice
         if [[ "$choice" == "0" ]]; then
             return 1
-        elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <=${#containers[@]} )); then
+        elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#containers[@]} )); then
             echo "${containers[$((choice - 1))]}"
             return 0
         else
@@ -169,7 +183,7 @@ ensure_nat_block() {
 *nat
 :PREROUTING ACCEPT [0:0]
 :POSTROUTING ACCEPT [0:0]
--A POSTROUTING -s ${prefix}.0/24 ! -d${prefix}.0/24 -j MASQUERADE
+-A POSTROUTING -s ${prefix}.0/24 ! -d ${prefix}.0/24 -j MASQUERADE
 COMMIT
 
 EOF
@@ -213,7 +227,7 @@ add_port_rule_single() {
         dnat_target="${ip}:${int_port}"
     fi
 
-    local nat_line="-A PREROUTING -p ${proto} --dport${ext_port} -m comment --comment \"${tag}\" -j DNAT --to-destination ${dnat_target}"
+    local nat_line="-A PREROUTING -p ${proto} --dport ${ext_port} -m comment --comment \"${tag}\" -j DNAT --to-destination ${dnat_target}"
 
     ensure_nat_block
     run_root_bash "
@@ -276,7 +290,7 @@ show_dashboard() {
         nat_lines="$(run_root_bash "grep -E 'lxc:' '$UFW_BEFORE_RULES' 2>/dev/null || true" 2>/dev/null || true)"
     fi
 
-    printf "\n${BOLD}\%-16s \%-9s \%-5s \%-15s \%s${NC}\n" "NAME" "STATE" "AUTO" "IP ADDRESS" "FORWARDED PORTS"
+    printf "\n${BOLD}%-16s %-9s %-5s %-15s %s${NC}\n" "NAME" "STATE" "AUTO" "IP ADDRESS" "FORWARDED PORTS"
     printf "%s\n" "--------------------------------------------------------------------------------"
 
     for c in "${containers[@]}"; do
@@ -291,7 +305,7 @@ show_dashboard() {
             auto="OFF"
         fi
 
-        ports_str="$(echo "$nat_lines" \vert{} grep -F "\"lxc:${c}:" | awk '
+        ports_str="$(echo "$nat_lines" | grep -F "\"lxc:${c}:" | awk '
             {
                 proto=""; dport=""; dest="";
                 for(i=1;i<=NF;i++) {
@@ -308,7 +322,7 @@ show_dashboard() {
 
         local color="$RED"
         [[ "$st" == "RUNNING" ]] && color="$GREEN"
-        printf "%-16s ${color}%-9s${NC} \%-5s \%-15s \%s\n" "$c" "$st" "$auto" "$ip" "$ports_str"
+        printf "%-16s ${color}%-9s${NC} %-5s %-15s %s\n" "$c" "$st" "$auto" "$ip" "$ports_str"
     done
     echo
 }
@@ -342,7 +356,7 @@ create_container() {
     echo "  3) Ubuntu 22.04 LTS (jammy)"
     echo "  4) 직접 입력 (코드네임)"
     local ver_choice release
-    read -rp "선택 [1]: " ver_choice
+    read -rp "선택 (기본값: 1) [1]: " ver_choice
     ver_choice="${ver_choice:-1}"
     case "$ver_choice" in
         1) release="resolute" ;;
@@ -352,9 +366,10 @@ create_container() {
         *) err "잘못된 선택입니다."; return ;;
     esac
 
-    # 3) 고정 IP 자동 할당 여부 (기본 Y)
+    # 3) 고정 IP 자동 할당 여부 (기본값: Y)
     local use_static static_ip=""
-    read -rp "내부 고정 IP를 자동 할당할까요? [Y/n]: " use_static
+    echo
+    read -rp "내부 고정 IP를 자동 할당할까요? (기본값: Y) [Y/n]: " use_static
     use_static="${use_static:-Y}"
     if [[ "$use_static" =~ ^[Yy]$ ]]; then
         static_ip="$(find_next_free_ip)"
@@ -384,13 +399,21 @@ create_container() {
         fi
     done
 
-    # 5) 초기 셋업 자동화 여부 (기본 Y)
-    local do_bootstrap
+    # 5) 초기 셋업 항목 개별 선택 (모두 기본값: Y)
+    local do_ssh do_del_ubuntu do_autostart
     echo
-    read -rp "초기 셋업 자동화를 진행할까요? (SSH 설치, ubuntu 계정 삭제, 자동시작 설정 후 재시작) [Y/n]: " do_bootstrap
-    do_bootstrap="${do_bootstrap:-Y}"
+    echo -e "${BOLD}[초기 셋업 옵션 선택]${NC} (Enter 입력 시 기본값 Y 적용)"
+    read -rp "  1) openssh-server 설치 및 SSH 접속 활성화할까요? (기본값: Y) [Y/n]: " do_ssh
+    do_ssh="${do_ssh:-Y}"
+
+    read -rp "  2) 기본 'ubuntu' 계정과 잔여 파일을 완전히 삭제할까요? (기본값: Y) [Y/n]: " do_del_ubuntu
+    do_del_ubuntu="${do_del_ubuntu:-Y}"
+
+    read -rp "  3) 자동 시작(lxc.start.auto = 1) 설정 후 컨테이너를 재시작할까요? (기본값: Y) [Y/n]: " do_autostart
+    do_autostart="${do_autostart:-Y}"
 
     # 6) 컨테이너 생성 실행
+    echo
     info "컨테이너 '${name}' (Ubuntu ${release}, 계정: ${LXC_USER}) 생성 중..."
     if ! run_lxc lxc-create -t download -n "$name" -- -d ubuntu -r "$release" -a amd64; then
         err "컨테이너 생성에 실패했습니다."
@@ -404,11 +427,10 @@ create_container() {
     if [[ -n "$static_ip" ]]; then
         {
             echo ""
-            echo "# Static IP configured by lxcset.sh"
+            echo "# Static IP configured by lxckit.sh"
             echo "lxc.net.0.ipv4.address = ${static_ip}/24"
             echo "lxc.net.0.ipv4.gateway = auto"
         } >> "$cfg"
-        # root가 아닌 계정으로 파일 소유권 유지
         if [[ $EUID -eq 0 && "$LXC_USER" != "root" ]]; then
             chown "${LXC_USER}:${LXC_USER}" "$cfg"
         fi
@@ -426,21 +448,28 @@ create_container() {
         ok "root 비밀번호 설정 완료"
     fi
 
-    # 10) 초기 셋업 자동화
-    if [[ "$do_bootstrap" =~ ^[Yy]$ ]]; then
-        info "초기 셋업 진행 중 (openssh-server 설치 및 ubuntu 계정 삭제)..."
+    # 10-1) SSH 설치
+    if [[ "$do_ssh" =~ ^[Yy]$ ]]; then
+        info "openssh-server 설치 및 SSH 설정 중..."
         run_lxc lxc-attach -n "$name" -- bash -c '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq openssh-server >/dev/null
             mkdir -p /etc/ssh/sshd_config.d
-            cat <<EOF > /etc/ssh/sshd_config.d/99-lxcset.conf
+            cat <<EOF > /etc/ssh/sshd_config.d/99-lxckit.conf
 PermitRootLogin yes
 PasswordAuthentication yes
 EOF
             systemctl enable --now ssh >/dev/null 2>&1 || true
             systemctl restart ssh >/dev/null 2>&1 || true
+        '
+        ok "SSH 설치 및 활성화 완료"
+    fi
 
+    # 10-2) 기본 ubuntu 계정 삭제
+    if [[ "$do_del_ubuntu" =~ ^[Yy]$ ]]; then
+        info "기본 'ubuntu' 계정 및 잔여 흔적 삭제 중..."
+        run_lxc lxc-attach -n "$name" -- bash -c '
             if id ubuntu >/dev/null 2>&1; then
                 pkill -9 -u ubuntu 2>/dev/null || true
                 deluser --remove-home ubuntu >/dev/null 2>&1 || userdel -r ubuntu >/dev/null 2>&1 || true
@@ -448,9 +477,11 @@ EOF
             fi
             rm -rf /etc/sudoers.d/90-cloud-init-users /etc/sudoers.d/*ubuntu* /home/ubuntu /var/mail/ubuntu /var/spool/mail/ubuntu
         '
-        ok "SSH 설치 및 ubuntu 계정 완전 삭제 완료"
+        ok "기본 'ubuntu' 계정 삭제 완료"
+    fi
 
-        # lxc.start.auto = 1 추가
+    # 10-3) 자동 시작 설정 후 재시작
+    if [[ "$do_autostart" =~ ^[Yy]$ ]]; then
         if ! grep -qE '^[[:space:]]*lxc\.start\.auto' "$cfg"; then
             echo "lxc.start.auto = 1" >> "$cfg"
             if [[ $EUID -eq 0 && "$LXC_USER" != "root" ]]; then
@@ -527,7 +558,7 @@ manage_nat() {
             1)
                 local proto ext_port int_port
                 echo -e "\n프로토콜 선택:  1) TCP   2) UDP   3) TCP+UDP (BOTH)"
-                read -rp "선택 [1]: " p_choice
+                read -rp "선택 (기본값: 1) [1]: " p_choice
                 case "${p_choice:-1}" in
                     1) proto="tcp" ;;
                     2) proto="udp" ;;
@@ -676,9 +707,10 @@ power_and_attach() {
 # 메인 루프
 # ==============================================================================
 main_menu() {
+    check_dependencies
     while true; do
         echo -e "\n${BOLD}${BLUE}================================================${NC}"
-        echo -e "${BOLD}   LXC 통합 관리 도구 (lxcset.sh)${NC}"
+        echo -e "${BOLD}   LXC 통합 관리 도구 (lxckit.sh)${NC}"
         echo -e "${DIM}   LXC 실행 계정: ${LXC_USER} | 경로: ${LXC_DIR}${NC}"
         echo -e "${BOLD}${BLUE}================================================${NC}"
         echo "  1) 컨테이너 상태 대시보드"
