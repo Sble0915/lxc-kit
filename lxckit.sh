@@ -1,0 +1,705 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# lxcset.sh - Unprivileged/Privileged LXC & UFW NAT Manager
+# ==============================================================================
+set -uo pipefail
+
+# --- 색상 정의 ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+# --- 실행 계정 자동 감지 (권한 분기) ---
+CURRENT_USER="$(id -un)"
+if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    LXC_USER="$SUDO_USER"
+else
+    LXC_USER="$CURRENT_USER"
+fi
+
+LXC_UID="$(id -u "$LXC_USER")"
+LXC_HOME="$(getent passwd "$LXC_USER" | cut -d: -f6)"
+if [[ "$LXC_USER" == "root" ]]; then
+    LXC_DIR="/var/lib/lxc"
+else
+    LXC_DIR="${LXC_HOME}/.local/share/lxc"
+fi
+
+UFW_BEFORE_RULES="/etc/ufw/before.rules"
+UFW_BACKUP="/etc/ufw/before.rules.lxcset.bak"
+
+# --- 유틸리티 함수 ---
+info()  { echo -e "${BLUE}[INFO]${NC}$*"; }
+ok()    { echo -e "${GREEN}[OK]${NC}$*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC}$*"; }
+err()   { echo -e "${RED}[ERROR]${NC}$*"; }
+pause() { echo; read -rp "계속하려면 Enter를 누르세요..."; }
+
+# LXC 명령어를 LXC_USER 권한으로 실행
+run_lxc() {
+    if [[ "$CURRENT_USER" == "$LXC_USER" ]]; then
+        "$@"
+    else
+        local runtime_dir="/run/user/${LXC_UID}"
+        sudo -u "$LXC_USER" -H \
+            env XDG_RUNTIME_DIR="$runtime_dir" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+                "$@"
+    fi
+}
+
+# 방화벽/NAT 작업을 root 권한으로 실행 (sudo 불가 시 su 폴백)
+run_root_bash() {
+    local script="$1"
+    if [[ $EUID -eq 0 ]]; then
+        bash -c "$script"
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        sudo bash -c "$script"
+    elif command -v sudo >/dev/null 2>&1 && groups "$CURRENT_USER" | grep -qwE 'sudo|wheel|admin'; then
+        sudo bash -c "$script"
+    else
+        warn "방화벽/NAT 설정을 위해 root 비밀번호가 필요합니다."
+        su - root -c "$script"
+    fi
+}
+
+# 컨테이너 목록 배열 반환
+get_containers() {
+    run_lxc lxc-ls -1 2>/dev/null | sed '/^$/d'
+}
+
+# 컨테이너 선택 UI
+select_container() {
+    local prompt="${1:-컨테이너를 선택하세요}"
+    local containers=()
+    mapfile -t containers < <(get_containers)
+
+    if [[ ${#containers[@]} -eq 0 ]]; then
+        warn "생성된 컨테이너가 없습니다. (대상 계정: ${LXC_USER})"
+        return 1
+    fi
+
+    echo -e "\n${BOLD}${prompt}${NC}" >&2
+    local i=1
+    for c in "${containers[@]}"; do
+        local st ip
+        st="$(run_lxc lxc-info -n "$c" -sH 2>/dev/null || echo "UNKNOWN")"
+        ip="$(run_lxc lxc-info -n "$c" -iH 2>/dev/null | head -n1)"
+        [[ -z "$ip" ]] && ip="-"
+        printf "  ${CYAN}\%2d)${NC} %-18s [%-7s] IP: %s\n" "$i" "$c" "$st" "$ip" >&2
+        ((i++))
+    done
+    echo -e "  ${DIM} 0) 취소${NC}" >&2
+
+    local choice
+    while true; do
+        read -rp "번호 입력: " choice
+        if [[ "$choice" == "0" ]]; then
+            return 1
+        elif [[ "$choice" =~ ^[0-9]+$]] && (( choice >= 1 && choice <=${#containers[@]} )); then
+            echo "${containers[$((choice - 1))]}"
+            return 0
+        else
+            err "올바른 번호를 입력하세요." >&2
+        fi
+    done
+}
+
+# lxcbr0 대역 확인 (기본 10.0.3)
+get_bridge_prefix() {
+    local cidr
+    cidr="$(ip -4 -o addr show dev lxcbr0 2>/dev/null | awk '{print $4}' | head -n1)"
+    if [[ -n "$cidr" ]]; then
+        echo "$cidr" | awk -F'[./]' '{print $1"."$2"."$3}'
+    else
+        echo "10.0.3"
+    fi
+}
+
+# 사용 가능한 다음 고정 IP 탐색 (.10 ~ .250)
+find_next_free_ip() {
+    local prefix used_ips host_octet candidate
+    prefix="$(get_bridge_prefix)"
+
+    used_ips="$(
+        {
+            grep -hroE "${prefix}\.[0-9]+" "${LXC_DIR}"/*/config 2>/dev/null || true
+            run_lxc lxc-ls -f 2>/dev/null | grep -oE "${prefix}\.[0-9]+" || true
+        } | sort -u
+    )"
+
+    for host_octet in $(seq 10 250); do
+        candidate="${prefix}.${host_octet}"
+        if ! grep -qx "$candidate" <<< "$used_ips"; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 컨테이너 IP 조회 (실행 중 IP 우선, 없으면 config 고정 IP)
+get_container_ip() {
+    local name="$1"
+    local ip
+    ip="$(run_lxc lxc-info -n "$name" -iH 2>/dev/null | head -n1)"
+    if [[ -z "$ip" && -f "${LXC_DIR}/${name}/config" ]]; then
+        ip="$(grep -E '^[[:space:]]*lxc\.net\.0\.ipv4\.address' "${LXC_DIR}/${name}/config" 2>/dev/null \
+            | awk -F'=' '{print $2}' | tr -d ' ' | cut -d'/' -f1 | tail -n1)"
+    fi
+    echo "$ip"
+}
+
+# --- 방화벽 / NAT 헬퍼 ---
+
+# /etc/ufw/before.rules 에 *nat 블록이 없으면 생성
+ensure_nat_block() {
+    local prefix
+    prefix="$(get_bridge_prefix)"
+    run_root_bash "
+        if ! grep -q '^\*nat' '$UFW_BEFORE_RULES'; then
+            cp '$UFW_BEFORE_RULES' '$UFW_BACKUP'
+            tmp=\$(mktemp)
+            cat <<EOF > \"\$tmp\"
+*nat
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A POSTROUTING -s ${prefix}.0/24 ! -d${prefix}.0/24 -j MASQUERADE
+COMMIT
+
+EOF
+            cat '$UFW_BEFORE_RULES' >> \"\$tmp\"
+            mv \"\$tmp\" '$UFW_BEFORE_RULES'
+            chmod 640 '$UFW_BEFORE_RULES'
+        fi
+    "
+}
+
+# UFW 안전 재적용 (실패 시 백업 복원)
+apply_ufw_safely() {
+    info "UFW 및 NAT 규칙을 적용하는 중..."
+    if ! run_root_bash "
+        if ufw --force disable >/dev/null 2>&1 && ufw --force enable >/dev/null 2>&1; then
+            exit 0
+        else
+            if [[ -f '$UFW_BACKUP' ]]; then
+                cp '$UFW_BACKUP' '$UFW_BEFORE_RULES'
+                ufw --force disable >/dev/null 2>&1
+                ufw --force enable >/dev/null 2>&1
+            fi
+            exit 1
+        fi
+    "; then
+        err "UFW 적용 중 오류가 발생하여 이전 설정으로 자동 복구했습니다."
+        return 1
+    fi
+    ok "방화벽 및 NAT 규칙 적용 완료"
+}
+
+# NAT + UFW 포트 추가 (단일 프로토콜)
+add_port_rule_single() {
+    local name="$1" ip="$2" proto="$3" ext_port="$4" int_port="$5"
+    local tag="lxc:${name}:${proto}:${ext_port}"
+    local dnat_target
+
+    if [[ "$int_port" == *":"* ]]; then
+        dnat_target="${ip}:${int_port//:/-}"
+    else
+        dnat_target="${ip}:${int_port}"
+    fi
+
+    local nat_line="-A PREROUTING -p ${proto} --dport${ext_port} -m comment --comment \"${tag}\" -j DNAT --to-destination ${dnat_target}"
+
+    ensure_nat_block
+    run_root_bash "
+        cp '$UFW_BEFORE_RULES' '$UFW_BACKUP'
+        if grep -qF '\"${tag}\"' '$UFW_BEFORE_RULES'; then
+            echo 'DUPLICATE'
+            exit 0
+        fi
+        awk -v line='$nat_line' '
+            BEGIN { in_nat=0; inserted=0 }
+            /^\*nat/ { in_nat=1 }
+            in_nat && /^-A POSTROUTING/ && !inserted { print line; inserted=1 }
+            in_nat && /^COMMIT/ && !inserted { print line; inserted=1; in_nat=0 }
+            { print }
+        ' '$UFW_BEFORE_RULES' > '${UFW_BEFORE_RULES}.tmp'
+        mv '${UFW_BEFORE_RULES}.tmp' '$UFW_BEFORE_RULES'
+        chmod 640 '$UFW_BEFORE_RULES'
+
+        ufw allow '${ext_port}/${proto}' comment '${tag}' >/dev/null
+        ufw route allow proto '${proto}' to '${ip}' port '${int_port}' comment '${tag}' >/dev/null
+    "
+}
+
+# 특정 태그 패턴과 일치하는 NAT 및 UFW 규칙 삭제
+delete_rules_by_tag_prefix() {
+    local tag_pattern="$1"
+    run_root_bash "
+        cp '$UFW_BEFORE_RULES' '$UFW_BACKUP'
+        grep -vF '${tag_pattern}' '$UFW_BEFORE_RULES' > '${UFW_BEFORE_RULES}.tmp'
+        mv '${UFW_BEFORE_RULES}.tmp' '$UFW_BEFORE_RULES'
+        chmod 640 '$UFW_BEFORE_RULES'
+
+        nums=\$(ufw status numbered | grep -F '${tag_pattern}' | sed -n 's/^\[ *\([0-9]\+\)\].*/\1/p' | sort -rn)
+        for n in \$nums; do
+            yes | ufw delete \"\$n\" >/dev/null 2>&1 || true
+        done
+    "
+    apply_ufw_safely
+}
+
+# ==============================================================================
+# 기능 1: 상태 대시보드
+# ==============================================================================
+show_dashboard() {
+    echo -e "\n${BOLD}${CYAN}=== LXC 컨테이너 상태 대시보드 (계정: ${LXC_USER}) ===${NC}"
+    local containers=()
+    mapfile -t containers < <(get_containers)
+
+    if [[ ${#containers[@]} -eq 0 ]]; then
+        warn "등록된 컨테이너가 없습니다."
+        return
+    fi
+
+    local nat_lines=""
+    if [[ -r "$UFW_BEFORE_RULES" ]]; then
+        nat_lines="$(grep -E 'lxc:' "$UFW_BEFORE_RULES" 2>/dev/null || true)"
+    elif [[ $EUID -eq 0 ]]; then
+        nat_lines="$(grep -E 'lxc:' "$UFW_BEFORE_RULES" 2>/dev/null || true)"
+    else
+        nat_lines="$(run_root_bash "grep -E 'lxc:' '$UFW_BEFORE_RULES' 2>/dev/null || true" 2>/dev/null || true)"
+    fi
+
+    printf "\n${BOLD}\%-16s \%-9s \%-5s \%-15s \%s${NC}\n" "NAME" "STATE" "AUTO" "IP ADDRESS" "FORWARDED PORTS"
+    printf "%s\n" "--------------------------------------------------------------------------------"
+
+    for c in "${containers[@]}"; do
+        local st auto ip ports_str
+        st="$(run_lxc lxc-info -n "$c" -sH 2>/dev/null || echo "UNKNOWN")"
+        ip="$(get_container_ip "$c")"
+        [[ -z "$ip" ]] && ip="-"
+
+        if grep -qE '^[[:space:]]*lxc\.start\.auto[[:space:]]*=[[:space:]]*1' "${LXC_DIR}/${c}/config" 2>/dev/null; then
+            auto="ON"
+        else
+            auto="OFF"
+        fi
+
+        ports_str="$(echo "$nat_lines" \vert{} grep -F "\"lxc:${c}:" | awk '
+            {
+                proto=""; dport=""; dest="";
+                for(i=1;i<=NF;i++) {
+                    if($i=="-p") proto=$(i+1);
+                    if($i=="--dport") dport=$(i+1);
+                    if($i=="--to-destination") dest=$(i+1);
+                }
+                split(dest, a, ":");
+                iport = (a[2] != "") ? a[2] : dport;
+                printf "%s:%s->%s, ", proto, dport, iport;
+            }
+        ' | sed 's/, $//')"
+        [[ -z "$ports_str" ]] && ports_str="-"
+
+        local color="$RED"
+        [[ "$st" == "RUNNING" ]] && color="$GREEN"
+        printf "%-16s ${color}%-9s${NC} \%-5s \%-15s \%s\n" "$c" "$st" "$auto" "$ip" "$ports_str"
+    done
+    echo
+}
+
+# ==============================================================================
+# 기능 2: 컨테이너 생성
+# ==============================================================================
+create_container() {
+    echo -e "\n${BOLD}${CYAN}=== 새 LXC 컨테이너 생성 ===${NC}"
+
+    # 1) 이름 입력
+    local name
+    while true; do
+        read -rp "컨테이너 이름 입력 (영문/숫자/-/_): " name
+        if [[ -z "$name" ]]; then
+            warn "취소되었습니다."
+            return
+        elif [[ ! "$name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            err "영문, 숫자, '-', '_'만 사용할 수 있습니다."
+        elif run_lxc lxc-ls -1 2>/dev/null | grep -qx "$name"; then
+            err "이미 존재하는 컨테이너 이름입니다: $name"
+        else
+            break
+        fi
+    done
+
+    # 2) Ubuntu 버전 선택
+    echo -e "\nUbuntu 버전을 선택하세요:"
+    echo "  1) Ubuntu 26.04 (resolute)"
+    echo "  2) Ubuntu 24.04 LTS (noble)"
+    echo "  3) Ubuntu 22.04 LTS (jammy)"
+    echo "  4) 직접 입력 (코드네임)"
+    local ver_choice release
+    read -rp "선택 [1]: " ver_choice
+    ver_choice="${ver_choice:-1}"
+    case "$ver_choice" in
+        1) release="resolute" ;;
+        2) release="noble" ;;
+        3) release="jammy" ;;
+        4) read -rp "Ubuntu 코드네임 입력 (예: plucky): " release ;;
+        *) err "잘못된 선택입니다."; return ;;
+    esac
+
+    # 3) 고정 IP 자동 할당 여부 (기본 Y)
+    local use_static static_ip=""
+    read -rp "내부 고정 IP를 자동 할당할까요? [Y/n]: " use_static
+    use_static="${use_static:-Y}"
+    if [[ "$use_static" =~ ^[Yy]$ ]]; then
+        static_ip="$(find_next_free_ip)"
+        if [[ -n "$static_ip" ]]; then
+            info "할당 예정 고정 IP: ${GREEN}${static_ip}${NC}"
+        else
+            warn "빈 IP를 찾지 못해 DHCP로 생성합니다."
+        fi
+    fi
+
+    # 4) root 비밀번호 설정
+    local root_pw="" root_pw2=""
+    echo
+    while true; do
+        read -srp "컨테이너 root 비밀번호 입력 (비워두면 설정 안 함): " root_pw
+        echo
+        if [[ -z "$root_pw" ]]; then
+            warn "root 비밀번호 설정을 건너뜁니다."
+            break
+        fi
+        read -srp "root 비밀번호 확인: " root_pw2
+        echo
+        if [[ "$root_pw" == "$root_pw2" ]]; then
+            break
+        else
+            err "비밀번호가 일치하지 않습니다. 다시 입력하세요."
+        fi
+    done
+
+    # 5) 초기 셋업 자동화 여부 (기본 Y)
+    local do_bootstrap
+    echo
+    read -rp "초기 셋업 자동화를 진행할까요? (SSH 설치, ubuntu 계정 삭제, 자동시작 설정 후 재시작) [Y/n]: " do_bootstrap
+    do_bootstrap="${do_bootstrap:-Y}"
+
+    # 6) 컨테이너 생성 실행
+    info "컨테이너 '${name}' (Ubuntu ${release}, 계정: ${LXC_USER}) 생성 중..."
+    if ! run_lxc lxc-create -t download -n "$name" -- -d ubuntu -r "$release" -a amd64; then
+        err "컨테이너 생성에 실패했습니다."
+        return 1
+    fi
+    ok "컨테이너 생성 완료"
+
+    local cfg="${LXC_DIR}/${name}/config"
+
+    # 7) 고정 IP 적용
+    if [[ -n "$static_ip" ]]; then
+        {
+            echo ""
+            echo "# Static IP configured by lxcset.sh"
+            echo "lxc.net.0.ipv4.address = ${static_ip}/24"
+            echo "lxc.net.0.ipv4.gateway = auto"
+        } >> "$cfg"
+        # root가 아닌 계정으로 파일 소유권 유지
+        if [[ $EUID -eq 0 && "$LXC_USER" != "root" ]]; then
+            chown "${LXC_USER}:${LXC_USER}" "$cfg"
+        fi
+        ok "고정 IP(${static_ip}) 설정 완료"
+    fi
+
+    # 8) 컨테이너 시작 및 네트워크 대기
+    info "컨테이너 시작 중..."
+    run_lxc lxc-start -n "$name"
+    sleep 3
+
+    # 9) root 비밀번호 적용
+    if [[ -n "$root_pw" ]]; then
+        printf 'root:%s\n' "$root_pw" | run_lxc lxc-attach -n "$name" -- chpasswd
+        ok "root 비밀번호 설정 완료"
+    fi
+
+    # 10) 초기 셋업 자동화
+    if [[ "$do_bootstrap" =~ ^[Yy]$ ]]; then
+        info "초기 셋업 진행 중 (openssh-server 설치 및 ubuntu 계정 삭제)..."
+        run_lxc lxc-attach -n "$name" -- bash -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq openssh-server >/dev/null
+            mkdir -p /etc/ssh/sshd_config.d
+            cat <<EOF > /etc/ssh/sshd_config.d/99-lxcset.conf
+PermitRootLogin yes
+PasswordAuthentication yes
+EOF
+            systemctl enable --now ssh >/dev/null 2>&1 || true
+            systemctl restart ssh >/dev/null 2>&1 || true
+
+            if id ubuntu >/dev/null 2>&1; then
+                pkill -9 -u ubuntu 2>/dev/null || true
+                deluser --remove-home ubuntu >/dev/null 2>&1 || userdel -r ubuntu >/dev/null 2>&1 || true
+                groupdel ubuntu 2>/dev/null || true
+            fi
+            rm -rf /etc/sudoers.d/90-cloud-init-users /etc/sudoers.d/*ubuntu* /home/ubuntu /var/mail/ubuntu /var/spool/mail/ubuntu
+        '
+        ok "SSH 설치 및 ubuntu 계정 완전 삭제 완료"
+
+        # lxc.start.auto = 1 추가
+        if ! grep -qE '^[[:space:]]*lxc\.start\.auto' "$cfg"; then
+            echo "lxc.start.auto = 1" >> "$cfg"
+            if [[ $EUID -eq 0 && "$LXC_USER" != "root" ]]; then
+                chown "${LXC_USER}:${LXC_USER}" "$cfg"
+            fi
+        fi
+        ok "자동 시작(lxc.start.auto = 1) 설정 완료"
+
+        info "설정 반영을 위해 컨테이너를 재시작합니다..."
+        run_lxc lxc-stop -n "$name" -k 2>/dev/null || true
+        run_lxc lxc-start -n "$name"
+        sleep 2
+        ok "컨테이너 재시작 완료"
+    fi
+
+    local final_ip
+    final_ip="$(get_container_ip "$name")"
+    echo -e "\n${GREEN}${BOLD}✔ '${name}' 생성 및 구성이 완료되었습니다!${NC}"
+    echo -e "  - 내부 IP: ${CYAN}${final_ip:-확인 중}${NC}"
+    echo -e "  - 외부 접속이 필요하면 메인 메뉴의 [4. NAT 포트포워딩 관리]에서 포트를 연결하세요."
+}
+
+# ==============================================================================
+# 기능 3: 컨테이너 삭제 (NAT + UFW 규칙 일괄 정리)
+# ==============================================================================
+delete_container() {
+    local name
+    name="$(select_container "삭제할 컨테이너를 선택하세요")" || return
+
+    echo -e "${RED}${BOLD}경고:${NC} '${name}' 컨테이너와 연결된 모든 NAT/UFW 포트포워딩 규칙이 영구 삭제됩니다."
+    read -rp "정말 삭제하시겠습니까? 컨테이너 이름('${name}')을 다시 입력: " confirm
+    if [[ "$confirm" != "$name" ]]; then
+        warn "일치하지 않아 삭제를 취소했습니다."
+        return
+    fi
+
+    info "'${name}' 컨테이너 중지 및 삭제 중..."
+    run_lxc lxc-stop -n "$name" -k 2>/dev/null || true
+    if run_lxc lxc-destroy -n "$name"; then
+        ok "컨테이너 '${name}' 삭제 완료"
+    else
+        err "컨테이너 삭제 중 오류가 발생했습니다."
+        return 1
+    fi
+
+    info "'${name}' 관련 NAT 및 UFW 규칙 정리 중..."
+    delete_rules_by_tag_prefix "lxc:${name}:"
+    ok "'${name}' 및 관련 네트워크 설정이 모두 제거되었습니다."
+}
+
+# ==============================================================================
+# 기능 4: NAT 포트포워딩 관리 (추가 / 개별 삭제 / 조회)
+# ==============================================================================
+manage_nat() {
+    local name
+    name="$(select_container "NAT 포트를 관리할 컨테이너를 선택하세요")" || return
+
+    local ip
+    ip="$(get_container_ip "$name")"
+    if [[ -z "$ip" ]]; then
+        err "'${name}'의 내부 IP를 확인할 수 없습니다. 컨테이너를 먼저 시작하거나 고정 IP를 설정하세요."
+        return
+    fi
+
+    while true; do
+        echo -e "\n${BOLD}${CYAN}=== NAT 포트포워딩 관리: ${name} (${ip}) ===${NC}"
+        echo "  1) 포트 포워딩 추가 (단일 / 범위, TCP / UDP / BOTH)"
+        echo "  2) 포트 포워딩 개별 삭제"
+        echo "  3) 현재 할당된 포트 조회"
+        echo "  0) 이전 메뉴로"
+        read -rp "선택: " sub
+
+        case "$sub" in
+            1)
+                local proto ext_port int_port
+                echo -e "\n프로토콜 선택:  1) TCP   2) UDP   3) TCP+UDP (BOTH)"
+                read -rp "선택 [1]: " p_choice
+                case "${p_choice:-1}" in
+                    1) proto="tcp" ;;
+                    2) proto="udp" ;;
+                    3) proto="both" ;;
+                    *) err "잘못된 선택입니다."; continue ;;
+                esac
+
+                read -rp "외부 포트 입력 (단일: 222 / 범위: 62101:62103): " ext_port
+                if [[ ! "$ext_port" =~ ^[0-9]+(:[0-9]+)?$ ]]; then
+                    err "올바른 포트 형식이 아닙니다. (예: 222 또는 62101:62103)"
+                    continue
+                fi
+
+                read -rp "컨테이너 내부 포트 입력 [기본값: ${ext_port}]: " int_port
+                int_port="${int_port:-$ext_port}"
+                if [[ ! "$int_port" =~ ^[0-9]+(:[0-9]+)?$ ]]; then
+                    err "올바른 포트 형식이 아닙니다."
+                    continue
+                fi
+
+                if [[ "$ext_port" == *":"* && "$int_port" != *":"* ]] || [[ "$ext_port" != *":"* && "$int_port" == *":"* ]]; then
+                    err "포트 범위는 외부와 내부 형식을 동일하게 맞춰야 합니다."
+                    continue
+                fi
+
+                info "규칙 추가 중 (${proto^^} ${ext_port} -> ${ip}:${int_port})..."
+                if [[ "$proto" == "both" ]]; then
+                    add_port_rule_single "$name" "$ip" "tcp" "$ext_port" "$int_port"
+                    add_port_rule_single "$name" "$ip" "udp" "$ext_port" "$int_port"
+                else
+                    add_port_rule_single "$name" "$ip" "$proto" "$ext_port" "$int_port"
+                fi
+                apply_ufw_safely
+                ;;
+
+            2)
+                local rules=()
+                mapfile -t rules < <(run_root_bash "grep -F '\"lxc:${name}:' '$UFW_BEFORE_RULES' 2>/dev/null || true")
+                if [[ ${#rules[@]} -eq 0 ]]; then
+                    warn "'${name}'에 등록된 포트포워딩 규칙이 없습니다."
+                    continue
+                fi
+
+                echo -e "\n${BOLD}삭제할 포트 규칙을 선택하세요:${NC}"
+                local idx=1
+                local tags=()
+                for r in "${rules[@]}"; do
+                    local tag p dp dest
+                    tag="$(echo "$r" | sed -n 's/.*--comment "\([^"]*\)".*/\1/p')"
+                    p="$(echo "$r" | awk '{for(i=1;i<=NF;i++) if($i=="-p") print $(i+1)}')"
+                    dp="$(echo "$r" | awk '{for(i=1;i<=NF;i++) if($i=="--dport") print $(i+1)}')"
+                    dest="$(echo "$r" | awk '{for(i=1;i<=NF;i++) if($i=="--to-destination") print $(i+1)}')"
+                    tags+=("$tag")
+                    printf "  ${CYAN}%2d)${NC} %-4s 외부:%-12s -> %s  ${DIM}[%s]${NC}\n" "$idx" "${p^^}" "$dp" "$dest" "$tag"
+                    ((idx++))
+                done
+                echo -e "  ${DIM} 0) 취소${NC}"
+
+                local del_choice
+                read -rp "번호 입력: " del_choice
+                if [[ "$del_choice" == "0" ]]; then
+                    continue
+                elif [[ "$del_choice" =~ ^[0-9]+$ ]] && (( del_choice >= 1 && del_choice <= ${#tags[@]} )); then
+                    local target_tag="${tags[$((del_choice - 1))]}"
+                    info "규칙 삭제 중: ${target_tag}"
+                    delete_rules_by_tag_prefix "$target_tag"
+                else
+                    err "올바른 번호를 입력하세요."
+                fi
+                ;;
+
+            3)
+                echo -e "\n${BOLD}[${name}] 현재 NAT 포트포워딩 목록:${NC}"
+                local found
+                found="$(run_root_bash "grep -F '\"lxc:${name}:' '$UFW_BEFORE_RULES' 2>/dev/null || true")"
+                if [[ -z "$found" ]]; then
+                    warn "등록된 포트가 없습니다."
+                else
+                    echo "$found" | awk '{
+                        p=""; dp=""; dest="";
+                        for(i=1;i<=NF;i++) {
+                            if($i=="-p") p=$(i+1);
+                            if($i=="--dport") dp=$(i+1);
+                            if($i=="--to-destination") dest=$(i+1);
+                        }
+                        printf "  - %-4s 외부:%-12s -> %s\n", toupper(p), dp, dest;
+                    }'
+                fi
+                ;;
+
+            0) return ;;
+            *) err "잘못된 입력입니다." ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# 기능 5: 전원 제어 및 즉시 접속
+# ==============================================================================
+power_and_attach() {
+    local name
+    name="$(select_container "제어할 컨테이너를 선택하세요")" || return
+
+    while true; do
+        local st ip
+        st="$(run_lxc lxc-info -n "$name" -sH 2>/dev/null || echo "UNKNOWN")"
+        ip="$(get_container_ip "$name")"
+        echo -e "\n${BOLD}${CYAN}=== 전원 제어 및 접속: ${name} (${st} / IP: ${ip:-없음}) ===${NC}"
+        echo "  1) 시작 (Start)"
+        echo "  2) 정상 중지 (Stop)"
+        echo "  3) 강제 중지 (Force Stop)"
+        echo "  4) 재시작 (Restart)"
+        echo "  5) 즉시 셸 접속 (lxc-attach)"
+        echo "  0) 이전 메뉴로"
+        read -rp "선택: " act
+
+        case "$act" in
+            1)
+                run_lxc lxc-start -n "$name" && ok "'${name}' 시작됨" || err "시작 실패"
+                ;;
+            2)
+                run_lxc lxc-stop -n "$name" && ok "'${name}' 중지됨" || err "중지 실패"
+                ;;
+            3)
+                run_lxc lxc-stop -n "$name" -k && ok "'${name}' 강제 중지됨" || err "강제 중지 실패"
+                ;;
+            4)
+                run_lxc lxc-stop -n "$name" -k 2>/dev/null || true
+                run_lxc lxc-start -n "$name" && ok "'${name}' 재시작됨" || err "재시작 실패"
+                ;;
+            5)
+                if [[ "$st" != "RUNNING" ]]; then
+                    err "컨테이너가 실행 중이 아닙니다. 먼저 시작해 주세요."
+                else
+                    info "'${name}' 셸에 접속합니다. (나오려면 exit 입력)"
+                    run_lxc lxc-attach -n "$name"
+                fi
+                ;;
+            0) return ;;
+            *) err "잘못된 입력입니다." ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# 메인 루프
+# ==============================================================================
+main_menu() {
+    while true; do
+        echo -e "\n${BOLD}${BLUE}================================================${NC}"
+        echo -e "${BOLD}   LXC 통합 관리 도구 (lxcset.sh)${NC}"
+        echo -e "${DIM}   LXC 실행 계정: ${LXC_USER} | 경로: ${LXC_DIR}${NC}"
+        echo -e "${BOLD}${BLUE}================================================${NC}"
+        echo "  1) 컨테이너 상태 대시보드"
+        echo "  2) 컨테이너 생성 (고정 IP / 비밀번호 / 초기 셋업)"
+        echo "  3) 컨테이너 삭제 (NAT & UFW 규칙 일괄 정리)"
+        echo "  4) NAT 포트포워딩 관리 (추가 / 개별 삭제 / 조회)"
+        echo "  5) 컨테이너 전원 제어 & 즉시 접속"
+        echo "  0) 종료"
+        echo -e "${BLUE}------------------------------------------------${NC}"
+        read -rp "메뉴 선택: " choice
+
+        case "$choice" in
+            1) show_dashboard; pause ;;
+            2) create_container; pause ;;
+            3) delete_container; pause ;;
+            4) manage_nat ;;
+            5) power_and_attach ;;
+            0) echo "종료합니다."; exit 0 ;;
+            *) err "올바른 번호를 입력하세요." ;;
+        esac
+    done
+}
+
+main_menu
