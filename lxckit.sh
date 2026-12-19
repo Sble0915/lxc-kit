@@ -101,7 +101,7 @@ select_container() {
         read -rp "번호 입력: " choice
         if [[ "$choice" == "0" ]]; then
             return 1
-        elif [[ "$choice" =~ ^[0-9]+$]] && (( choice >= 1 && choice <=${#containers[@]} )); then
+        elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <=${#containers[@]} )); then
             echo "${containers[$((choice - 1))]}"
             return 0
         else
