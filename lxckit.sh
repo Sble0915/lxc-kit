@@ -48,7 +48,12 @@ pause() { echo; read -rp "계속하려면 Enter를 누르세요..."; }
 check_dependencies() {
     if ! command -v lxc-create >/dev/null 2>&1; then
         err "'lxc-create' 명령어를 찾을 수 없습니다. 현재 시스템에 LXC가 설치되어 있지 않습니다."
-        echo -e "  설치 명령어: ${CYAN}sudo apt update && sudo apt install -y lxc lxc-templates${NC}"
+        echo -e "  설치 명령어: ${CYAN}sudo apt update && sudo apt install -y lxc lxc-templates uidmap${NC}"
+        exit 1
+    fi
+    if [[ "$LXC_USER" != "root" ]] && ! command -v newuidmap >/dev/null 2>&1; then
+        err "비특권 LXC 실행에 필요한 'uidmap'(newuidmap/newgidmap) 패키지가 없습니다."
+        echo -e "  설치 명령어: ${CYAN}sudo apt update && sudo apt install -y uidmap${NC}"
         exit 1
     fi
 }
@@ -110,13 +115,17 @@ run_root_bash() {
     fi
 }
 
-# 비특권 LXC 실행 환경 자동 점검 및 생성 (일반 계정 전용)
+# 비특권 LXC 실행 환경 및 재부팅 자동 시작 환경 자동 점검·구성 (일반 계정 전용)
 ensure_unprivileged_env() {
     [[ "$LXC_USER" == "root" ]] && return 0
 
     local lxc_cfg_dir="${LXC_HOME}/.config/lxc"
     local lxc_default_conf="${lxc_cfg_dir}/default.conf"
     local usernet_file="/etc/lxc/lxc-usernet"
+    local delegate_conf="/etc/systemd/system/user@.service.d/delegate.conf"
+    local apparmor_autostart="/etc/apparmor.d/lxc-autostart"
+    local user_systemd_dir="${LXC_HOME}/.config/systemd/user"
+    local autostart_unit="${user_systemd_dir}/lxc-autostart.service"
     local changed=0
 
     # 1) /etc/subuid, /etc/subgid 확인 및 미등록 시 비충돌 대역 자동 할당
@@ -196,13 +205,94 @@ EOF
         fi
     done
 
-    # 5) 로그아웃/스크립트 종료 후에도 컨테이너 유지를 위한 linger 활성화
+    # 5) 로그아웃/재부팅 후 컨테이너 유지를 위한 linger 활성화
     if command -v loginctl >/dev/null 2>&1; then
         if [[ "$(loginctl show-user "$LXC_USER" -p Linger --value 2>/dev/null || echo no)" != "yes" ]]; then
             run_root_bash "loginctl enable-linger '${LXC_USER}'"
             ok "'${LXC_USER}' 계정 백그라운드 유지(linger) 활성화 완료"
             changed=1
         fi
+    fi
+
+    # 6) systemd user@.service cgroup v2 컨트롤러 위임 보장
+    if [[ ! -f "$delegate_conf" ]]; then
+        info "비특권 cgroup v2 위임 설정(${delegate_conf})을 추가합니다..."
+        run_root_bash "
+            mkdir -p /etc/systemd/system/user@.service.d
+            cat <<'EOF' > '$delegate_conf'
+[Service]
+Delegate=cpu cpuset io memory pids
+EOF
+            systemctl daemon-reload
+        "
+        ok "user@.service cgroup v2 위임 설정 완료"
+        changed=1
+    fi
+
+    # 7) 최신 Ubuntu(24.04/26.04+) AppArmor unprivileged_userns 차단 해제 (lxc-autostart)
+    if [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]] \
+        && [[ -f "/etc/apparmor.d/abi/4.0" ]] \
+        && command -v apparmor_parser >/dev/null 2>&1 \
+        && [[ ! -f "$apparmor_autostart" ]]; then
+        info "AppArmor 비특권 userns 허용 프로파일(${apparmor_autostart})을 등록합니다..."
+        if run_root_bash "
+            cat <<'EOF' > '$apparmor_autostart'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile lxc-autostart /usr/bin/lxc-autostart flags=(unconfined) {
+  userns,
+}
+EOF
+            if ! apparmor_parser -r '$apparmor_autostart'; then
+                rm -f '$apparmor_autostart'
+                exit 1
+            fi
+        "; then
+            ok "AppArmor lxc-autostart userns 프로파일 적용 완료"
+            changed=1
+        else
+            warn "AppArmor 프로파일 적용을 건너뛰었습니다. (시스템 구성을 확인하세요)"
+        fi
+    fi
+
+    # 8) 재부팅 시 비특권 컨테이너 자동 시작용 systemd 사용자 서비스 등록
+    if [[ ! -f "$autostart_unit" ]]; then
+        info "비특권 컨테이너 재부팅 자동 시작 서비스(${autostart_unit})를 등록합니다..."
+        mkdir -p "$user_systemd_dir"
+        cat <<'EOF' > "$autostart_unit"
+[Unit]
+Description=Autostart Unprivileged LXC Containers
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Delegate=yes
+KillMode=none
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/bin/lxc-autostart
+ExecStop=/usr/bin/lxc-autostart -s
+
+[Install]
+WantedBy=default.target
+EOF
+        if [[ $EUID -eq 0 ]]; then
+            chown "${LXC_USER}:${LXC_USER}" "${LXC_HOME}/.config" "${LXC_HOME}/.config/systemd" 2>/dev/null || true
+            chown -R "${LXC_USER}:${LXC_USER}" "$user_systemd_dir"
+        fi
+
+        if ! run_lxc systemctl --user daemon-reload >/dev/null 2>&1 \
+            || ! run_lxc systemctl --user enable lxc-autostart.service >/dev/null 2>&1; then
+            mkdir -p "${user_systemd_dir}/default.target.wants"
+            ln -sf "$autostart_unit" "${user_systemd_dir}/default.target.wants/lxc-autostart.service"
+            if [[ $EUID -eq 0 ]]; then
+                chown -h "${LXC_USER}:${LXC_USER}" "${user_systemd_dir}/default.target.wants/lxc-autostart.service"
+                chown "${LXC_USER}:${LXC_USER}" "${user_systemd_dir}/default.target.wants"
+            fi
+        fi
+        ok "lxc-autostart.service 사용자 자동 시작 서비스 등록 완료"
+        changed=1
     fi
 
     if [[ $changed -eq 1 ]]; then
@@ -333,11 +423,19 @@ EOF
     "
 }
 
-# 호스트 lxcbr0 포워딩 및 UFW 기본 허용 보장
+# 호스트 lxcbr0 브리지, IP 포워딩(영구), UFW 기본 허용 보장
 ensure_host_bridge_network() {
+    run_root_bash "
+        if ! ip link show lxcbr0 >/dev/null 2>&1 && systemctl list-unit-files lxc-net.service >/dev/null 2>&1; then
+            systemctl enable --now lxc-net >/dev/null 2>&1 || true
+        fi
+        if [[ ! -f /etc/sysctl.d/99-lxckit.conf ]]; then
+            echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/99-lxckit.conf
+        fi
+        sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+    "
     ensure_nat_block
     run_root_bash "
-        sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
         if command -v ufw >/dev/null 2>&1 && ufw status | grep -q 'Status: active'; then
             ufw allow in on lxcbr0 >/dev/null 2>&1 || true
             ufw route allow in on lxcbr0 >/dev/null 2>&1 || true
