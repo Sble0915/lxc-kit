@@ -36,6 +36,7 @@ fi
 
 UFW_BEFORE_RULES="/etc/ufw/before.rules"
 UFW_BACKUP="/etc/ufw/before.rules.lxckit.bak"
+LXCKIT_GPU_UDEV_RULE="/etc/udev/rules.d/99-lxckit-gpu.rules"
 
 # --- 유틸리티 함수 ---
 info()  { echo -e "${BLUE}[INFO]${NC} $*"; }
@@ -398,7 +399,7 @@ get_container_ip() {
     echo "$ip"
 }
 
-# --- 자원 제한(cgroup v2) 헬퍼 ---
+# --- 자원 제한(cgroup v2) 및 GPU 패스스루 헬퍼 ---
 
 # config에서 특정 키의 마지막 값 읽기
 get_config_value() {
@@ -437,11 +438,34 @@ format_cpu_quota() {
     fi
 }
 
+# 현재 컨테이너 GPU 패스스루 상태 문자열 반환
+get_gpu_passthrough_status() {
+    local cfg="$1"
+    [[ -f "$cfg" ]] || { echo "미설정"; return; }
+    if grep -q '^# >>> lxckit:gpu:begin' "$cfg" 2>/dev/null; then
+        local label
+        label="$(grep '^# >>> lxckit:gpu:begin' "$cfg" | head -n1 | sed -n 's/.*(\(.*\))/\1/p')"
+        echo "${label:-활성}"
+    elif grep -qE '^[[:space:]]*lxc\.mount\.entry[[:space:]]*=.*[[:space:]]dev/(dri|nvidia|kfd)' "$cfg" 2>/dev/null; then
+        echo "수동 설정 감지됨 (manual)"
+    else
+        echo "미설정"
+    fi
+}
+
+# 컨테이너에 GPU 패스스루가 활성화되어 있는지 여부 (0: 활성, 1: 비활성)
+has_gpu_passthrough() {
+    local cfg="$1"
+    [[ -f "$cfg" ]] || return 1
+    grep -q '^# >>> lxckit:gpu:begin' "$cfg" 2>/dev/null \
+        || grep -qE '^[[:space:]]*lxc\.mount\.entry[[:space:]]*=.*[[:space:]]dev/(dri|nvidia|kfd)' "$cfg" 2>/dev/null
+}
+
 # 대시보드용 자원 제한 요약 문자열 반환
 format_container_limits() {
     local name="$1"
     local cfg="${LXC_DIR}/${name}/config"
-    local cpu_raw ram_raw swap_raw cpu_str ram_str swap_str
+    local cpu_raw ram_raw swap_raw cpu_str ram_str swap_str base_str
     cpu_raw="$(get_config_value "$cfg" "lxc.cgroup2.cpu.max")"
     ram_raw="$(get_config_value "$cfg" "lxc.cgroup2.memory.max")"
     swap_raw="$(get_config_value "$cfg" "lxc.cgroup2.memory.swap.max")"
@@ -451,11 +475,17 @@ format_container_limits() {
     [[ -z "$swap_raw" || "$swap_raw" == "max" ]] && swap_str="-" || swap_str="$swap_raw"
 
     if [[ "$cpu_str" == "-" && "$ram_str" == "-" && "$swap_str" == "-" ]]; then
-        echo "unlimited"
+        base_str="unlimited"
     elif [[ "$swap_str" == "-" ]]; then
-        echo "${cpu_str}/${ram_str}"
+        base_str="${cpu_str}/${ram_str}"
     else
-        echo "${cpu_str}/${ram_str}/S:${swap_str}"
+        base_str="${cpu_str}/${ram_str}/S:${swap_str}"
+    fi
+
+    if has_gpu_passthrough "$cfg"; then
+        echo "${base_str}+GPU"
+    else
+        echo "$base_str"
     fi
 }
 
@@ -473,6 +503,347 @@ apply_cgroup2_live() {
     else
         warn "config에 저장했으나 실행 중 즉시 반영에 실패했습니다. 컨테이너 재시작(또는 호스트 재부팅) 후 적용됩니다."
     fi
+}
+
+# 장치 노드의 10진수 Major 번호 반환 (특권 LXC cgroup2.devices.allow 용)
+get_device_major() {
+    local dev="$1"
+    [[ -e "$dev" ]] || return 1
+    local hex_major
+    hex_major="$(stat -c '%t' "$dev" 2>/dev/null || true)"
+    [[ -n "$hex_major" ]] || return 1
+    echo $((16#${hex_major}))
+}
+
+# 호스트 udev 권한 규칙 적용 (비특권 LXC GPU 접근 권한 보장)
+ensure_host_gpu_udev() {
+    local mode="${1:-dri}" # dri | nvidia
+    info "호스트 GPU 장치 접근 권한(udev 규칙)을 적용하는 중..."
+    run_root_bash "
+        cat <<'EOF' > '${LXCKIT_GPU_UDEV_RULE}'
+# Managed by lxckit.sh - Allow unprivileged LXC GPU passthrough
+SUBSYSTEM==\"drm\", KERNEL==\"renderD*\", MODE=\"0666\"
+SUBSYSTEM==\"drm\", KERNEL==\"card*\", MODE=\"0666\"
+KERNEL==\"kfd\", MODE=\"0666\"
+KERNEL==\"nvidia*\", MODE=\"0666\"
+EOF
+        udevadm control --reload-rules >/dev/null 2>&1 || true
+        udevadm trigger --subsystem-match=drm >/dev/null 2>&1 || true
+        chmod 666 /dev/dri/card* /dev/dri/renderD* 2>/dev/null || true
+        [[ -e /dev/kfd ]] && chmod 666 /dev/kfd 2>/dev/null || true
+
+        if [[ '${mode}' == 'nvidia' ]]; then
+            if command -v nvidia-modprobe >/dev/null 2>&1; then
+                nvidia-modprobe -u -c=0 >/dev/null 2>&1 || true
+            fi
+            chmod 666 /dev/nvidia* /dev/nvidia-caps/* 2>/dev/null || true
+        fi
+    "
+    ok "호스트 GPU 권한 규칙 적용 완료 (${LXCKIT_GPU_UDEV_RULE})"
+}
+
+# 컨테이너 config에서 기존 lxckit GPU 마커 블록 안전 제거 (소유권 유지)
+remove_gpu_block_from_config() {
+    local cfg="$1"
+    cp "$cfg" "${cfg}.gpu.bak"
+    sed -i '/^# >>> lxckit:gpu:begin/,/^# <<< lxckit:gpu:end/d' "$cfg"
+    if [[ $EUID -eq 0 && "$LXC_USER" != "root" ]]; then
+        chown "${LXC_USER}:${LXC_USER}" "$cfg" "${cfg}.gpu.bak" 2>/dev/null || true
+    fi
+}
+
+# 관리 블록 외 수동 GPU 마운트 항목 존재 여부 확인
+has_manual_gpu_entries() {
+    local cfg="$1"
+    [[ -f "$cfg" ]] || return 1
+    awk '
+        /^# >>> lxckit:gpu:begin/ { in_blk=1; next }
+        /^# <<< lxckit:gpu:end/   { in_blk=0; next }
+        !in_blk && /^[[:space:]]*lxc\.mount\.entry[[:space:]]*=.*[[:space:]]dev\/(dri|nvidia|kfd)/ { found=1 }
+        END { exit !found }
+    ' "$cfg" 2>/dev/null
+}
+
+# 호스트 GPU 목록 자동 탐지 및 출력
+detect_host_gpus() {
+    echo -e "${BLUE}------------------------------------------------------------${NC}"
+    echo -e "${BOLD}  [호스트 감지된 GPU 장치]${NC}"
+    local found=0
+
+    # 1) DRM 장치 (Intel / AMD / NVIDIA KMS)
+    local card_path card_name render_name pci_slot gpu_desc vendor_id r
+    for card_path in /sys/class/drm/card[0-9]*; do
+        [[ -e "$card_path" ]] || continue
+        card_name="$(basename "$card_path")"
+        [[ "$card_name" =~ ^card[0-9]+$ ]] || continue
+
+        render_name="없음"
+        for r in "$card_path"/device/drm/renderD*; do
+            [[ -e "$r" ]] && render_name="$(basename "$r")" && break
+        done
+
+        gpu_desc="알 수 없는 GPU"
+        if [[ -L "$card_path/device" ]]; then
+            pci_slot="$(basename "$(readlink -f "$card_path/device")")"
+            if command -v lspci >/dev/null 2>&1; then
+                gpu_desc="$(lspci -s "$pci_slot" 2>/dev/null | sed 's/^[^ ]* //')"
+            elif [[ -r "$card_path/device/vendor" ]]; then
+                vendor_id="$(cat "$card_path/device/vendor" 2>/dev/null || true)"
+                case "$vendor_id" in
+                    0x8086) gpu_desc="Intel GPU (${pci_slot})" ;;
+                    0x1002) gpu_desc="AMD GPU (${pci_slot})" ;;
+                    0x10de) gpu_desc="NVIDIA GPU (${pci_slot})" ;;
+                    *)      gpu_desc="PCI ${pci_slot} (${vendor_id})" ;;
+                esac
+            fi
+        fi
+
+        echo -e "  - ${CYAN}/dev/dri/${card_name}${NC} (렌더: ${GREEN}${render_name}${NC}) : ${gpu_desc}"
+        found=1
+    done
+
+    # 2) AMD KFD (ROCm / Compute)
+    if [[ -e /dev/kfd ]]; then
+        echo -e "  - ${CYAN}/dev/kfd${NC} 감지됨 (AMD Compute / ROCm 지원)"
+    fi
+
+    # 3) NVIDIA 외장 GPU 장치
+    if ls /dev/nvidia[0-9]* >/dev/null 2>&1; then
+        local nv_ver="확인 불가" nv_list="" nvdev
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            nv_ver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)"
+        fi
+        for nvdev in /dev/nvidia[0-9]*; do
+            [[ -e "$nvdev" ]] && nv_list+="$(basename "$nvdev") "
+        done
+        echo -e "  - ${CYAN}NVIDIA${NC} 감지됨: ${nv_list}(호스트 드라이버: ${GREEN}${nv_ver}${NC})"
+        found=1
+    fi
+
+    if [[ $found -eq 0 ]]; then
+        echo -e "  - ${YELLOW}감지된 GPU 장치(/dev/dri, /dev/nvidia*)가 없습니다.${NC}"
+    fi
+    echo -e "${BLUE}------------------------------------------------------------${NC}"
+}
+
+# GPU 패스스루 설정 서브메뉴 (기능 6에서 호출)
+manage_gpu_passthrough() {
+    local name="$1"
+    local cfg="$2"
+
+    while true; do
+        local cur_status
+        cur_status="$(get_gpu_passthrough_status "$cfg")"
+
+        echo -e "\n${BOLD}${CYAN}=== GPU 패스스루 관리: ${name} ===${NC}"
+        echo -e "  현재 설정: ${GREEN}${cur_status}${NC}"
+        detect_host_gpus
+
+        if has_manual_gpu_entries "$cfg"; then
+            warn "config에 수동으로 추가된 dev/dri 또는 dev/nvidia 항목이 감지되었습니다."
+            echo -e "  ${DIM}중복 마운트 충돌 방지를 위해 필요 시 수동 항목을 직접 정리하세요.${NC}"
+        fi
+
+        echo "  1) 내장/외장 DRM 전체 공유 (/dev/dri + AMD /dev/kfd) [Intel/AMD 권장]"
+        echo "  2) 특정 DRM 카드만 선택 패스스루 (멀티 GPU 환경용)"
+        echo "  3) NVIDIA 외장 GPU 패스스루 (/dev/nvidia* + /dev/dri)"
+        echo "  4) GPU 패스스루 해제 (lxckit 설정 제거)"
+        echo "  0) 이전 메뉴로"
+        read -rp "선택: " gpu_choice
+
+        local new_block=""
+        local need_restart=0
+        local priv_rules=""
+
+        case "$gpu_choice" in
+            1)
+                if [[ ! -d /dev/dri ]]; then
+                    err "호스트에 /dev/dri 장치가 없어 설정할 수 없습니다."
+                    continue
+                fi
+                ensure_host_gpu_udev "dri"
+
+                # 특권 컨테이너(root)일 때만 cgroup2 장치 허용 규칙 추가
+                if [[ "$LXC_USER" == "root" ]]; then
+                    priv_rules="lxc.cgroup2.devices.allow = c 226:* rwm"
+                    if [[ -e /dev/kfd ]]; then
+                        local kfd_maj
+                        kfd_maj="$(get_device_major /dev/kfd || true)"
+                        [[ -n "$kfd_maj" ]] && priv_rules="${priv_rules}
+lxc.cgroup2.devices.allow = c ${kfd_maj}:* rwm"
+                    fi
+                fi
+
+                new_block="# >>> lxckit:gpu:begin (DRM 전체: /dev/dri)"
+                [[ -n "$priv_rules" ]] && new_block="${new_block}
+${priv_rules}"
+                new_block="${new_block}
+lxc.mount.entry = /dev/dri dev/dri none bind,optional,create=dir"
+                if [[ -e /dev/kfd ]]; then
+                    new_block="${new_block}
+lxc.mount.entry = /dev/kfd dev/kfd none bind,optional,create=file"
+                fi
+                new_block="${new_block}
+# <<< lxckit:gpu:end"
+                need_restart=1
+                info "컨테이너 내부에서 하드웨어 가속을 쓰려면 사용자 공간 드라이버를 설치하세요:"
+                echo -e "  ${DIM}apt update && apt install -y vainfo mesa-va-drivers intel-media-va-driver mesa-vulkan-drivers${NC}"
+                ;;
+
+            2)
+                if [[ ! -d /dev/dri ]]; then
+                    err "호스트에 /dev/dri 장치가 없습니다."
+                    continue
+                fi
+                local sel_card
+                read -rp "마운트할 카드 이름 입력 (예: card0 / 취소: Enter): " sel_card
+                [[ -z "$sel_card" ]] && { warn "취소되었습니다."; continue; }
+                if [[ ! "$sel_card" =~ ^card[0-9]+$ ]] || [[ ! -e "/dev/dri/${sel_card}" ]]; then
+                    err "올바르지 않은 카드 이름이거나 장치가 존재하지 않습니다: /dev/dri/${sel_card}"
+                    continue
+                fi
+
+                local sel_render="" r
+                for r in "/sys/class/drm/${sel_card}"/device/drm/renderD*; do
+                    [[ -e "$r" ]] && sel_render="$(basename "$r")" && break
+                done
+
+                ensure_host_gpu_udev "dri"
+
+                if [[ "$LXC_USER" == "root" ]]; then
+                    priv_rules="lxc.cgroup2.devices.allow = c 226:* rwm"
+                fi
+
+                new_block="# >>> lxckit:gpu:begin (DRM 개별: ${sel_card}${sel_render:+/${sel_render}})"
+                [[ -n "$priv_rules" ]] && new_block="${new_block}
+${priv_rules}"
+                new_block="${new_block}
+lxc.mount.entry = /dev/dri/${sel_card} dev/dri/${sel_card} none bind,optional,create=file"
+                if [[ -n "$sel_render" && -e "/dev/dri/${sel_render}" ]]; then
+                    new_block="${new_block}
+lxc.mount.entry = /dev/dri/${sel_render} dev/dri/${sel_render} none bind,optional,create=file"
+                fi
+                new_block="${new_block}
+# <<< lxckit:gpu:end"
+                warn "멀티 GPU 환경에서는 재부팅 시 커널 인식 순서에 따라 card0/card1 번호가 바뀔 수 있습니다."
+                need_restart=1
+                ;;
+
+            3)
+                if ! ls /dev/nvidia[0-9]* >/dev/null 2>&1; then
+                    err "호스트에 /dev/nvidia* 장치가 감지되지 않았습니다. 호스트 NVIDIA 드라이버를 확인하세요."
+                    continue
+                fi
+                ensure_host_gpu_udev "nvidia"
+
+                local nv_idx nvdev nvname
+                read -rp "특정 NVIDIA GPU 번호만 지정할까요? (전체=Enter, 예: 0): " nv_idx
+                if [[ -n "$nv_idx" ]] && [[ ! "$nv_idx" =~ ^[0-9]+$ || ! -e "/dev/nvidia${nv_idx}" ]]; then
+                    err "/dev/nvidia${nv_idx} 장치가 존재하지 않습니다."
+                    continue
+                fi
+
+                if [[ "$LXC_USER" == "root" ]]; then
+                    priv_rules="lxc.cgroup2.devices.allow = c 195:* rwm"
+                    local maj_seen=" 195 " dev_chk d_maj
+                    for dev_chk in /dev/nvidia-uvm /dev/nvidia-caps/nvidia-cap1 /dev/dri/card0; do
+                        d_maj="$(get_device_major "$dev_chk" || true)"
+                        if [[ -n "$d_maj" && "$maj_seen" != *" ${d_maj} "* ]]; then
+                            priv_rules="${priv_rules}
+lxc.cgroup2.devices.allow = c ${d_maj}:* rwm"
+                            maj_seen="${maj_seen}${d_maj} "
+                        fi
+                    done
+                fi
+
+                new_block="# >>> lxckit:gpu:begin (NVIDIA${nv_idx:+ GPU#${nv_idx}})"
+                [[ -n "$priv_rules" ]] && new_block="${new_block}
+${priv_rules}"
+                new_block="${new_block}
+lxc.mount.entry = /dev/nvidiactl dev/nvidiactl none bind,optional,create=file
+lxc.mount.entry = /dev/nvidia-uvm dev/nvidia-uvm none bind,optional,create=file
+lxc.mount.entry = /dev/nvidia-uvm-tools dev/nvidia-uvm-tools none bind,optional,create=file
+lxc.mount.entry = /dev/nvidia-modeset dev/nvidia-modeset none bind,optional,create=file"
+
+                if [[ -d /dev/nvidia-caps ]]; then
+                    new_block="${new_block}
+lxc.mount.entry = /dev/nvidia-caps dev/nvidia-caps none bind,optional,create=dir"
+                fi
+
+                if [[ -n "$nv_idx" ]]; then
+                    new_block="${new_block}
+lxc.mount.entry = /dev/nvidia${nv_idx} dev/nvidia${nv_idx} none bind,optional,create=file"
+                else
+                    for nvdev in /dev/nvidia[0-9]*; do
+                        [[ -e "$nvdev" ]] || continue
+                        nvname="$(basename "$nvdev")"
+                        new_block="${new_block}
+lxc.mount.entry = ${nvdev} dev/${nvname} none bind,optional,create=file"
+                    done
+                fi
+
+                if [[ -d /dev/dri ]]; then
+                    new_block="${new_block}
+lxc.mount.entry = /dev/dri dev/dri none bind,optional,create=dir"
+                fi
+                new_block="${new_block}
+# <<< lxckit:gpu:end"
+
+                warn "컨테이너 내부에도 호스트와 동일한 버전의 NVIDIA 사용자 공간 드라이버(--no-kernel-module)를 설치해야 nvidia-smi/CUDA가 동작합니다."
+                need_restart=1
+                ;;
+
+            4)
+                if ! grep -q '^# >>> lxckit:gpu:begin' "$cfg" 2>/dev/null; then
+                    warn "제거할 lxckit GPU 패스스루 설정이 없습니다."
+                    if has_manual_gpu_entries "$cfg"; then
+                        warn "수동으로 추가된 dev/dri 또는 dev/nvidia 항목은 ${cfg}에서 직접 삭제해야 합니다."
+                    fi
+                    continue
+                fi
+                remove_gpu_block_from_config "$cfg"
+                ok "'${name}' 컨테이너의 GPU 패스스루 설정을 제거했습니다."
+                need_restart=1
+                ;;
+
+            0) return ;;
+            *) err "잘못된 선택입니다."; continue ;;
+        esac
+
+        # 신규 블록 기록 (옵션 1~3)
+        if [[ -n "$new_block" ]]; then
+            remove_gpu_block_from_config "$cfg"
+            printf "\n%s\n" "$new_block" >> "$cfg"
+            if [[ $EUID -eq 0 && "$LXC_USER" != "root" ]]; then
+                chown "${LXC_USER}:${LXC_USER}" "$cfg"
+            fi
+            ok "'${name}' 컨테이너에 GPU 패스스루 설정을 저장했습니다."
+        fi
+
+        # 실행 중 컨테이너면 재시작 여부 확인 (장치 마운트는 재시작 필요)
+        if [[ $need_restart -eq 1 ]]; then
+            local st
+            st="$(run_lxc lxc-info -n "$name" -sH 2>/dev/null || echo "STOPPED")"
+            if [[ "$st" == "RUNNING" ]]; then
+                local ans
+                read -rp "GPU 마운트를 반영하려면 '${name}'을(를) 재시작해야 합니다. 지금 재시작할까요? [y/N]: " ans
+                if [[ "$ans" =~ ^[Yy]$ ]]; then
+                    info "'${name}' 재시작 중..."
+                    run_lxc lxc-stop -n "$name" >/dev/null 2>&1 || run_lxc lxc-stop -n "$name" -k >/dev/null 2>&1 || true
+                    if start_lxc_container "$name"; then
+                        sleep 2
+                        ok "'${name}' 재시작 완료"
+                    else
+                        err "'${name}' 재시작 실패 (백업: ${cfg}.gpu.bak)"
+                    fi
+                else
+                    info "다음 컨테이너 재시작 시 GPU 패스스루 설정이 반영됩니다."
+                fi
+            else
+                info "컨테이너가 중지 상태이므로 다음 시작 시 GPU 설정이 반영됩니다."
+            fi
+        fi
+    done
 }
 
 # --- 방화벽 / NAT 헬퍼 ---
@@ -626,8 +997,8 @@ show_dashboard() {
         nat_lines="$(run_root_bash "grep -E 'lxc:' '$UFW_BEFORE_RULES' 2>/dev/null || true" 2>/dev/null || true)"
     fi
 
-    printf "\n${BOLD}%-15s %-8s %-4s %-14s %-15s %s${NC}\n" "NAME" "STATE" "AUTO" "IP ADDRESS" "LIMITS(C/R)" "FORWARDED PORTS"
-    printf "%s\n" "--------------------------------------------------------------------------------------------"
+    printf "\n${BOLD}%-15s %-8s %-4s %-14s %-18s %s${NC}\n" "NAME" "STATE" "AUTO" "IP ADDRESS" "LIMITS(C/R/G)" "FORWARDED PORTS"
+    printf "%s\n" "-----------------------------------------------------------------------------------------------"
 
     for c in "${containers[@]}"; do
         local st auto ip limits_str ports_str
@@ -659,7 +1030,7 @@ show_dashboard() {
 
         local color="$RED"
         [[ "$st" == "RUNNING" ]] && color="$GREEN"
-        printf "%-15s ${color}%-8s${NC} %-4s %-14s %-15s %s\n" "$c" "$st" "$auto" "$ip" "$limits_str" "$ports_str"
+        printf "%-15s ${color}%-8s${NC} %-4s %-14s %-18s %s\n" "$c" "$st" "$auto" "$ip" "$limits_str" "$ports_str"
     done
     echo
 }
@@ -1081,7 +1452,7 @@ power_and_attach() {
 }
 
 # ==============================================================================
-# 기능 6: 컨테이너 자원 제한 관리 (CPU / RAM / Swap - cgroup v2)
+# 기능 6: 컨테이너 자원 제한 관리 (CPU / RAM / Swap / GPU)
 # ==============================================================================
 manage_resources() {
     local name
@@ -1098,11 +1469,12 @@ manage_resources() {
     host_mem="$(free -h 2>/dev/null | awk '/^Mem:/ {print $2}' || echo "?")"
 
     while true; do
-        local st cpu_cfg ram_cfg swap_cfg cpu_disp ram_disp swap_disp
+        local st cpu_cfg ram_cfg swap_cfg cpu_disp ram_disp swap_disp gpu_disp
         st="$(run_lxc lxc-info -n "$name" -sH 2>/dev/null || echo "UNKNOWN")"
         cpu_cfg="$(get_config_value "$cfg" "lxc.cgroup2.cpu.max")"
         ram_cfg="$(get_config_value "$cfg" "lxc.cgroup2.memory.max")"
         swap_cfg="$(get_config_value "$cfg" "lxc.cgroup2.memory.swap.max")"
+        gpu_disp="$(get_gpu_passthrough_status "$cfg")"
 
         cpu_disp="$(format_cpu_quota "$cpu_cfg")"
         [[ "$cpu_disp" == "-" ]] && cpu_disp="무제한" || cpu_disp="${cpu_disp} (${cpu_cfg})"
@@ -1112,10 +1484,12 @@ manage_resources() {
         echo -e "\n${BOLD}${CYAN}=== 자원 제한 관리: ${name} (${st}) ===${NC}"
         echo -e "${DIM}  호스트 전체 자원: CPU ${host_cpus}코어 / RAM ${host_mem}${NC}"
         echo -e "  현재 설정 - CPU: ${GREEN}${cpu_disp}${NC} | RAM: ${GREEN}${ram_disp}${NC} | Swap: ${GREEN}${swap_disp}${NC}"
+        echo -e "  GPU 패스스루: ${GREEN}${gpu_disp}${NC}"
         echo "  1) CPU 최대 코어 수 설정 (예: 2, 1.5 / 무제한: max)"
         echo "  2) RAM 최대 용량 설정 (예: 4G, 2048M / 무제한: max)"
         echo "  3) Swap 최대 용량 설정 (예: 1G, 0=차단 / 무제한: max)"
-        echo "  4) 모든 자원 제한 초기화 (무제한)"
+        echo "  4) GPU 패스스루 관리 (내장 iGPU / 외장 AMD·NVIDIA)"
+        echo "  5) CPU / RAM / Swap 제한 초기화 (무제한, GPU 설정 유지)"
         echo "  0) 이전 메뉴로"
         read -rp "선택: " r_act
 
@@ -1190,10 +1564,14 @@ manage_resources() {
                 ;;
 
             4)
+                manage_gpu_passthrough "$name" "$cfg"
+                ;;
+
+            5)
                 set_or_remove_config_key "$cfg" "lxc.cgroup2.cpu.max" ""
                 set_or_remove_config_key "$cfg" "lxc.cgroup2.memory.max" ""
                 set_or_remove_config_key "$cfg" "lxc.cgroup2.memory.swap.max" ""
-                ok "모든 자원 제한을 무제한으로 초기화했습니다."
+                ok "CPU / RAM / Swap 제한을 무제한으로 초기화했습니다. (GPU 패스스루 설정은 유지됨)"
                 apply_cgroup2_live "$name" "cpu.max" "max 100000"
                 apply_cgroup2_live "$name" "memory.max" "max"
                 apply_cgroup2_live "$name" "memory.swap.max" "max"
@@ -1221,7 +1599,7 @@ main_menu() {
         echo "  3) 컨테이너 삭제 (NAT & UFW 규칙 일괄 정리)"
         echo "  4) NAT 포트포워딩 관리 (추가 / 개별 삭제 / 조회)"
         echo "  5) 컨테이너 전원 제어 & 즉시 접속"
-        echo "  6) 컨테이너 자원 제한 관리 (CPU / RAM / Swap)"
+        echo "  6) 컨테이너 자원 제한 관리 (CPU / RAM / Swap / GPU)"
         echo "  0) 종료"
         echo -e "${BLUE}------------------------------------------------${NC}"
         read -rp "메뉴 선택: " choice
